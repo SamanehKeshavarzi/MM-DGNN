@@ -1,0 +1,1550 @@
+"""*****************************************************************************************************************************************************************************************"""
+"""**Libs**"""
+"""*****************************************************************************************************************************************************************************************"""
+import torch # Imports the torch library for PyTorch operations
+import torch.nn as nn # Imports the nn module for neural network definition
+import torch.nn.functional as F # Imports the functional module for activation functions
+import torch.optim as optim # Imports the torch.optim library for optimization algorithms
+import pickle # Imports the pickle library for serializing and deserializing Python objects
+import numpy as np # Imports the NumPy library for numerical operations
+import os # Import the OS library for file operations
+import scipy.sparse as sp # Import the SciPy sparse matrix library
+import time # Import the time library for timekeeping
+import pandas as pd # Import the pandas library for data analysis
+
+"""*****************************************************************************************************************************************************************************************"""
+"""**model**"""
+"""*****************************************************************************************************************************************************************************************"""
+# Define a class named FusionGCN that inherits from the nn.Module class
+class FusionGCN(nn.Module):
+    # Constructor method that initializes the model parameters
+    def __init__(self, in_F=3, out_F=64, kernel_size=1, dropout=0.2):
+        super(FusionGCN, self).__init__()  # Initializes the parent class constructor
+        # Set the input feature size
+        self.in_F = in_F
+        # Set the output feature size
+        self.out_F = out_F
+        # Set the hidden feature size (explicitly set to input feature size)
+        self.hidden_features = in_F
+        # Set the kernel size for the convolutional layers
+        self.kernel_size = kernel_size
+        # Define the first convolutional layer with 1D kernel
+        self.conv1 = nn.Conv1d(self.in_F, self.hidden_features, kernel_size)
+        # Define the activation function as LeakyReLU
+        self.activation = nn.LeakyReLU()
+        # Define the dropout layer with specified dropout rate
+        self.dropout = nn.Dropout(dropout)
+        # Define the second convolutional layer with 1D kernel
+        self.conv2 = nn.Conv1d(self.hidden_features, self.out_F, kernel_size)
+
+    # Forward pass method that defines the data flow through the network
+    def forward(self, x_tensors):
+        x_tensors = [torch.transpose(tensor, 0, 1) for tensor in x_tensors]  # Transpose tensors for 1D convolution
+
+        # Calculate element-wise products for 2D tensors
+        pairwise_products = torch.einsum('ij,ij->ij', x_tensors[0], x_tensors[1])
+        for i in range(2, len(x_tensors)):
+            pairwise_products = torch.einsum('ij,ij->ij', pairwise_products, x_tensors[i])
+
+        x = pairwise_products.contiguous()  # Ensure contiguous memory layout
+        x = self.conv1(x)  # Apply the first convolutional layer
+        x = self.activation(x)  # Apply LeakyReLU activation
+        x = self.dropout(x)  # Apply dropout for regularization
+        x = self.conv2(x)  # Apply the second convolutional layer
+        x = x.detach()  # Detach from computational graph (prevents gradients)
+        x = F.normalize(x, dim=1)  # Normalize along dimension 1
+        x = adaptive_thresholding(x)  # Apply adaptive thresholding for sparsity
+        x = torch.transpose(x, 0, 1)  # Transpose back for output
+        x = F.elu(x)  # Apply ELU activation
+        x = F.relu(x)  # Apply ReLU activation
+        return x  # Return the final output tensor
+
+# Define a function for adaptive thresholding
+def adaptive_thresholding(adjacency_matrix):
+    # Calculate the mean and standard deviation of the adjacency matrix
+    mean = adjacency_matrix.mean()
+    std = adjacency_matrix.std()
+    # Set the threshold to be 3 standard deviations above the mean
+    threshold = mean + 3 * std
+    # Remove edges with weights below the threshold
+    for i in range(adjacency_matrix.shape[0]):
+        for j in range(adjacency_matrix.shape[1]):
+            if adjacency_matrix[i, j] < threshold:
+                adjacency_matrix[i, j] = 0.0
+    # Return the updated adjacency matrix with thresholded edges
+    return adjacency_matrix
+"""*****************************************************************************************************************************************************************************************"""
+class My_model(nn.Module):
+      # Initialize the model
+    def __init__(self, batchSize, adjacencyMatrix1, adjacencyMatrix2, graph1, graph2, lastAdjacency, WeightMatrix, NodesNumbers,
+                 dropout=0.3, SupportsList=None, in_dim=2, out_dim=12, OutputChannelsFromPreviousLayer=40, DilationChannelsNumber=40,
+                 ChannelsSkipping=320, Finalchannels=640, kernel_size=2, ModelBlocksNumber=3, BlockLayersNumber=1):
+        super(My_model, self).__init__()
+        # Initialize graph objects and adjacency matrices
+        self.graph1 = graph1
+        self.graph2 = graph2
+        self.adjacencyMatrix1 = adjacencyMatrix1
+        self.adjacencyMatrix2 = adjacencyMatrix2
+        # Store batch size and dropout rate
+        self.batchSize = batchSize
+        self.dropout = dropout
+        # Define the number of model blocks and block layers
+        self.ModelBlocksNumber = ModelBlocksNumber
+        self.BlockLayersNumber = BlockLayersNumber
+        # Create a list of spatial attention layers
+        self.spatialAttentionLayer = nn.ModuleList()
+        # Create a list of batch normalization layers
+        self.batchNormalization = nn.ModuleList()
+        # Create a list of batch normalization layers for graph layers
+        self.batchNormalizationInGraphLayers = nn.ModuleList()
+        # Create a list of batch normalization layers for hypergraph layers
+        self.batchNormalizationInHyperGraphLayers = nn.ModuleList()
+        # Store the last adjacency matrix
+        self.lastAdjacency = lastAdjacency
+        # Store the weight matrix
+        self.WeightMatrix = WeightMatrix
+        # Create a list of hypergraph convolution edge-spatial attention layers
+        self.HypergraphConvolutionEdgeSpatialAttention = nn.ModuleList()
+        # Create a list of graph convolutional network dilated graph convolutional network weight layers
+        self.GraphConvNetDilatedGraphConvNetWeight = nn.ModuleList()
+        # Create a list of filters for each layer
+        self.filtersForEachLayer = nn.ModuleList()
+        # Create a list of filters for each layer in the hypergraph
+        self.filtersLayers_h = nn.ModuleList()
+        # Create a list of gates for each layer
+        self.gatesForEachLayer = nn.ModuleList()
+        # Create a list of gates for each layer in the hypergraph
+        self.gatesForEachLayer_h = nn.ModuleList()
+        # Create a list of dilated hypergraph convolution layers
+        self.dilatedHyperGraphConvolution = nn.ModuleList()
+        # Create a list of dilated graph convolution layers
+        self.dilatedGraphConvolution = nn.ModuleList()
+        # Create a list of connecting layers
+        self.connectingLayers = nn.ModuleList()
+        # Parameter for mapping nodes to hyperedges
+        self.HyperEdgesFromNodes = nn.Parameter(torch.rand(self.adjacencyMatrix1.size(1), 10).cuda(), requires_grad=True).cuda()
+        # Parameter for mapping hyperedges to nodes
+        self.NodesFromHyperEdges = nn.Parameter(torch.rand(10, self.adjacencyMatrix1.size(0)).cuda(), requires_grad=True).cuda()
+        # Parameter for node numbers in graph1
+        self.Graph1NodesNumber = nn.Parameter(torch.rand(self.adjacencyMatrix1.size(0), 10).cuda(), requires_grad=True).cuda()
+        # Parameter for node numbers in graph2
+        self.Graph2NodesNumber = nn.Parameter(torch.rand(10, self.adjacencyMatrix1.size(1)).cuda(), requires_grad=True).cuda()
+        # Hypergraph convolution weight parameter
+        self.HyperGraphConvNetWeight = nn.Parameter(torch.rand(self.adjacencyMatrix1.size(1)).cuda(), requires_grad=True).cuda()
+        # Initial convolution layer for model input
+        self.ModelStartState = nn.Conv2d(in_channels=in_dim, out_channels=OutputChannelsFromPreviousLayer, kernel_size=(1, 1))
+        # Store SupportsList
+        self.SupportsList = SupportsList
+        # Define incoming domain
+        IncomingDomain = 1
+        # Initialize SupportsList length
+        self.SupportsListLength = 0
+        # Update SupportsListLength with actual length of SupportsList
+        self.SupportsListLength += len(SupportsList)
+        # Store total number of nodes
+        self.NodesNumbers = NodesNumbers
+        # Parameter for mapping nodes to hyperedges with random initialization
+        self.hyperEdgesFromNodes = nn.Parameter(torch.randn(NodesNumbers, 10).cuda(), requires_grad=True).cuda()
+        # Parameter for mapping hyperedges to nodes with random initialization
+        self.nodesFromHyperEdges = nn.Parameter(torch.randn(10, NodesNumbers).cuda(), requires_grad=True).cuda()
+        # Increase SupportsListLength by 1
+        self.SupportsListLength += 1
+        # Loop through model blocks
+        for r in range(ModelBlocksNumber):
+            # Define extra incoming domain
+            extraIncomingDomain = kernel_size
+            # Define new dilation rate
+            DilationRateNEW = 2
+            # Loop through block layers
+            for n in range(BlockLayersNumber):
+                # Add a filter layer for current block layer
+                self.filtersForEachLayer.append(nn.Conv2d(in_channels=OutputChannelsFromPreviousLayer, out_channels=DilationChannelsNumber, kernel_size=(1, kernel_size), dilation=DilationRateNEW))
+                # Add a gate layer for current block layer
+                self.gatesForEachLayer.append(nn.Conv2d(in_channels=OutputChannelsFromPreviousLayer, out_channels=DilationChannelsNumber, kernel_size=(1, kernel_size), dilation=DilationRateNEW))
+                # Add a connecting layer for current block layer
+                self.connectingLayers.append(nn.Conv2d(in_channels=DilationChannelsNumber, out_channels=ChannelsSkipping, kernel_size=(1, 1)))
+                # Add a batch normalization layer for current block layer
+                self.batchNormalization.append(nn.BatchNorm2d(OutputChannelsFromPreviousLayer))
+                # Add a filter layer for hypergraph in current block layer
+                self.filtersLayers_h.append(nn.Conv2d(in_channels=1+OutputChannelsFromPreviousLayer*2, out_channels=DilationChannelsNumber, kernel_size=(1, kernel_size), dilation=DilationRateNEW))
+                # Add a gate layer for hypergraph in current block layer
+                self.gatesForEachLayer_h.append(nn.Conv2d(in_channels=1+OutputChannelsFromPreviousLayer*2, out_channels=DilationChannelsNumber, kernel_size=(1, kernel_size), dilation=DilationRateNEW))
+                # Add a spatial attention layer for current block layer
+                self.spatialAttentionLayer.append(SpatialAttention( OutputChannelsFromPreviousLayer, int(13-IncomingDomain+1), self.WeightMatrix.size(1), NodesNumbers))
+                # Update incoming domain
+                IncomingDomain += (extraIncomingDomain * 2)
+                # Add a dilated graph convolution layer for current block layer
+                self.dilatedGraphConvolution.append(DilatedGraphConvNet(DilationChannelsNumber, int(OutputChannelsFromPreviousLayer / 2), dropout))
+                # Add a hypergraph edge spatial attention layer for current block layer
+                self.HypergraphConvolutionEdgeSpatialAttention.append(HyperGraphConvNet_edge_At(OutputChannelsFromPreviousLayer, 1, dropout))
+                # Add a graph convolution layer for weight calculation in current block layer
+                self.GraphConvNetDilatedGraphConvNetWeight.append(GraphConvNet((OutputChannelsFromPreviousLayer), 1, dropout, support_length=2, order=1))
+                # Add a dilated hypergraph convolution layer for current block layer
+                self.dilatedHyperGraphConvolution.append(DilatedHyperGraphConvNet(DilationChannelsNumber, int(OutputChannelsFromPreviousLayer / 2), dropout))
+                # Add a batch normalization layer for graph in current block layer
+                self.batchNormalizationInGraphLayers.append(nn.BatchNorm2d(int(OutputChannelsFromPreviousLayer / 2)))
+                # Add a batch normalization layer for hypergraph in current block layer
+                self.batchNormalizationInHyperGraphLayers.append(nn.BatchNorm2d(int(OutputChannelsFromPreviousLayer / 2)))
+        # Convolution layer for first network output
+        self.NetworkFirstOutput = nn.Conv2d(in_channels=ChannelsSkipping, out_channels=Finalchannels, kernel_size=(1, 1), bias=True)
+        # Convolution layer for second network output
+        self.NetworkSecondOutput = nn.Conv2d(in_channels=Finalchannels, out_channels=out_dim, kernel_size=(1, 1), bias=True)
+        # Store final incoming domain
+        self.IncomingDomain = IncomingDomain
+        # Batch normalization layer for network input
+        self.NetworkInputBatchNormalizationLayer = nn.BatchNorm2d(in_dim, affine=False)
+        # Initialize NEWSupportsListWeight with zero tensors for each support
+        self.NEWSupportsListWeight = [torch.zeros([self.NodesNumbers, self.NodesNumbers]).repeat([self.batchSize, 1, 1]).cuda()]
+        # Add additional zero tensors to NEWSupportsListWeight
+        self.NEWSupportsListWeight = self.NEWSupportsListWeight + [torch.zeros([self.NodesNumbers, self.NodesNumbers]).repeat([self.batchSize, 1, 1]).cuda()]
+        # Add another zero tensor to NEWSupportsListWeight
+        self.NEWSupportsListWeight = self.NEWSupportsListWeight + [torch.zeros([self.NodesNumbers, self.NodesNumbers]).repeat([self.batchSize, 1, 1]).cuda()]
+    def forward(self, input):
+        ## Check input length and pad if necessary
+        # Get the input length
+        InputLength = input.size(3)
+        # Pad input with zeros if its length is less than IncomingDomain
+        if InputLength < self.IncomingDomain:
+            OUTPUT = nn.functional.pad(input, (self.IncomingDomain - InputLength, 0, 0, 0))
+        else:
+            OUTPUT = input
+        ## Apply batch normalization and initial convolution
+        OUTPUT = self.NetworkInputBatchNormalizationLayer(OUTPUT)
+        # Apply the initial state convolution
+        OUTPUT = self.ModelStartState(OUTPUT)
+        ## Initialize skip connection and attention coefficient
+        # Initialize skip connection to zero
+        SKIPPING = 0
+        # Calculate attention coefficient using softmax and ReLU
+        AttentionCoefficient = F.softmax(F.relu(torch.mm(self.hyperEdgesFromNodes, self.nodesFromHyperEdges)), dim=1)
+        # Repeat attention coefficient for batch size
+        NEWAttentionCoefficient = AttentionCoefficient.repeat([self.batchSize, 1, 1])
+        # Combine original supports list with attention coefficient
+        new_SupportsList = self.SupportsList + [AttentionCoefficient]
+        ## Prepare hypergraph related tensors
+        # Calculate EdgeNode_h using lastAdjacency and hyperedge connections
+        EdgeNode_h = (self.lastAdjacency * (torch.mm(self.HyperEdgesFromNodes, self.NodesFromHyperEdges)))
+        # Update adjacency matrices with node weights
+        self.adjacencyMatrix1_ = (self.adjacencyMatrix1 * (torch.mm(self.Graph1NodesNumber, self.Graph2NodesNumber)))
+        self.adjacencyMatrix2_ = (self.adjacencyMatrix2 * (torch.mm(self.Graph1NodesNumber, self.Graph2NodesNumber)))
+        # Set the third element of NEWSupportsListWeight to the attention coefficient
+        self.NEWSupportsListWeight[2] = NEWAttentionCoefficient.cuda()
+        # Create a tensor of identity matrices for batch size and nodes
+        Intermediate = torch.eye(self.NodesNumbers).repeat([self.batchSize, 1, 1]).cuda()
+        ## Loop through model blocks and layers
+        # Iterate over the model blocks and layers
+        for i in range(self.ModelBlocksNumber * self.BlockLayersNumber):
+            ## Hypergraph processing:
+            # Convert node features to edge features using adjacency matrices
+            EdgesObtainedNodes = ConvertingNodesToHyperEdges(OUTPUT, self.adjacencyMatrix1_, self.adjacencyMatrix2_, operation="concat")
+            # Concatenate edge features with weight matrix expanded for batch size and timesteps
+            EdgesObtainedNodes = torch.cat([EdgesObtainedNodes, self.WeightMatrix.repeat(1, 1, 1, EdgesObtainedNodes.size(3))], dim=1)
+            # Apply filter for hyperedges
+            HFilter = self.filtersLayers_h[i](EdgesObtainedNodes)
+            # Apply hyperbolic tangent activation to filter output
+            HFilter = torch.tanh(HFilter)
+            # Apply gate for hyperedges
+            HGate = self.gatesForEachLayer_h[i](EdgesObtainedNodes)
+            # Apply sigmoid activation to gate output
+            HGate = torch.sigmoid(HGate)
+            # Calculate final edge features
+            edgefeatures = HFilter * HGate
+            ## Graph processing
+            # Set the second element of NEWSupportsListWeight to the transposed identity matrix
+            self.NEWSupportsListWeight[1] = Intermediate.transpose(1,2)
+            # Multiply first element of NEWSupportsListWeight with first element of new_SupportsList
+            self.NEWSupportsListWeight[0] = self.NEWSupportsListWeight[0] * new_SupportsList[0]
+            # Multiply second element of NEWSupportsListWeight with second element of new_SupportsList
+            self.NEWSupportsListWeight[1] = self.NEWSupportsListWeight[1] * new_SupportsList[1]
+            # Save current output for later use
+            DilatedHyperGraphConvNetInput = OUTPUT
+            # Apply filter for nodes
+            FilterOutput = self.filtersForEachLayer[i](DilatedHyperGraphConvNetInput)
+            # Apply hyperbolic tangent activation to filter output
+            FilterOutput = torch.tanh(FilterOutput)
+            # Apply gate for nodes
+            GateOutput = self.gatesForEachLayer[i](DilatedHyperGraphConvNetInput)
+            # Apply sigmoid activation to gate output
+            GateOutput = torch.sigmoid(GateOutput)
+            # Calculate final node features
+            OUTPUT = FilterOutput * GateOutput
+            # Apply dilated graph convolution with updated weights
+            OUTPUT = self.dilatedGraphConvolution[i](OUTPUT, self.NEWSupportsListWeight)
+            # Apply batch normalization to node features
+            OUTPUT = self.batchNormalizationInGraphLayers[i](OUTPUT)
+            ## Calculate weight for dilated hypergraph convolution
+            # Save current output for weight calculation
+            DilatedHyperGraphConvNetWeightInput = DilatedHyperGraphConvNetInput
+            # Transpose output for averaging
+            DilatedHyperGraphConvNetWeightInput = DilatedHyperGraphConvNetWeightInput.transpose(1, 2)
+            # Calculate average across timesteps
+            DilatedHyperGraphConvNetWeightInput = torch.mean(DilatedHyperGraphConvNetWeightInput, 3)
+            # Transpose back for further processing
+            DilatedHyperGraphConvNetWeightInput = DilatedHyperGraphConvNetWeightInput.transpose(0, 2)
+            # Add a dimension for compatibility with weight layer
+            DilatedHyperGraphConvNetWeightInput = torch.unsqueeze(DilatedHyperGraphConvNetWeightInput, dim=0)
+            # Calculate weight using GraphConvNetDilatedGraphConvNetWeight layer and supports list
+            DilatedHyperGraphConvNetWeightInput = self.GraphConvNetDilatedGraphConvNetWeight[i](DilatedHyperGraphConvNetWeightInput, self.SupportsList)
+            # Remove the extra dimension added earlier
+            DilatedHyperGraphConvNetWeightInput = torch.squeeze(DilatedHyperGraphConvNetWeightInput)
+            # Transpose for matrix multiplication
+            DilatedHyperGraphConvNetWeightInput = DilatedHyperGraphConvNetWeightInput.transpose(0, 1)
+            # Calculate final weight using graph structures and diagonal embedding
+            DilatedHyperGraphConvNetWeightInput = self.graph1 @ (torch.diag_embed(DilatedHyperGraphConvNetWeightInput)) @ self.graph2
+            # Apply dilated hypergraph convolution with calculated weight
+            edgefeatures = self.dilatedHyperGraphConvolution[i](edgefeatures, DilatedHyperGraphConvNetWeightInput)
+            # Apply batch normalization to edge features
+            edgefeatures = self.batchNormalizationInHyperGraphLayers[i](edgefeatures)
+            # Update node features using graph creating function
+            OUTPUT = graphCreating(OUTPUT, edgefeatures, EdgeNode_h)
+            # Add last part of earlier output to current output
+            OUTPUT = OUTPUT + DilatedHyperGraphConvNetInput[:, :, :, -OUTPUT.size(3):]
+            # Apply batch normalization to final node features
+            OUTPUT = self.batchNormalization[i](OUTPUT)
+            # Save output for skip connection
+            State = OUTPUT
+            # Apply connecting layer for skip connection
+            State = self.connectingLayers[i](State)
+            # Adjust skip connection size for later addition
+            try:
+                SKIPPING = SKIPPING[:, :, :, -State.size(3):]
+            except:
+                SKIPPING = 0
+            # Accumulate skip connection with current output
+            SKIPPING = State + SKIPPING
+        # Apply leaky ReLU activation to accumulated skip connection
+        OUTPUT = F.leaky_relu(SKIPPING)
+        # Apply another leaky ReLU after first network output
+        OUTPUT = F.leaky_relu(self.NetworkFirstOutput(OUTPUT))
+        # Return final output after processing by second network output layer
+        OUTPUT = self.NetworkSecondOutput(OUTPUT)
+        return OUTPUT
+"""*****************************************************************************************************************************************************************************************"""
+class graphconv(nn.Module):
+    """
+    Graph convolutional layer.
+    Args:
+        None.
+    Attributes:
+        None.
+    """
+    def __init__(self):
+        """
+        Initialize the GraphConv layer.
+        """
+        super().__init__()
+    def forward(self, input, adjacency):
+        """
+        Forward pass of the GraphConv layer.
+        Args:
+            input (torch.Tensor): Input tensor.
+            adjacency (torch.Tensor): Adjacency matrix.
+        Returns:
+            torch.Tensor: Output tensor.
+        """
+        # Perform matrix multiplication between input and adjacency matrix
+        output = torch.einsum('ncvl,wv->ncwl', (input, adjacency))
+        # Return the output tensor
+        return output.contiguous()
+
+
+class my_graphconv(nn.Module):
+    """
+    MyGraphConv layer.
+    Args:
+        None.
+    Attributes:
+        None.
+    """
+    def __init__(self):
+        """
+        Initialize the MyGraphConv layer.
+        """
+        super().__init__()
+    def forward(self, input, adjacency):
+        """
+        Forward pass of the MyGraphConv layer.
+        Args:
+            input (torch.Tensor): Input tensor.
+            adjacency (torch.Tensor): Adjacency matrix.
+        Returns:
+            torch.Tensor: Output tensor.
+        """
+        # Perform matrix multiplication between input and adjacency matrix
+        output = torch.einsum('ncwl,nvw->ncvl', (input, adjacency))
+        # Return the output tensor
+        return output.contiguous()
+
+
+class linear(nn.Module):
+    """
+    Linear layer.
+    Args:
+        in_channels (int): Number of input channels.
+        out_channels (int): Number of output channels.
+    Attributes:
+        mlp (nn.Conv2d): Convolutional layer.
+    """
+    def __init__(self, in_channels, out_channels):
+        """
+        Initialize the linear layer.
+        Args:
+            in_channels (int): Number of input channels.
+            out_channels (int): Number of output channels.
+        """
+        super().__init__()
+        # Define the convolutional layer with a kernel size of (1, 1)
+        self.mlp = torch.nn.Conv2d(in_channels, out_channels, kernel_size=(1, 1), padding=(0, 0), stride=(1, 1), bias=True)
+    def forward(self, input):
+        """
+        Forward pass of the linear layer.
+        Args:
+            input (torch.Tensor): Input tensor.
+        Returns:
+            torch.Tensor: Output tensor.
+        """
+        # Apply the convolutional layer to the input tensor
+        output = self.mlp(input)
+        # Return the output tensor
+        return output
+
+
+class dilated_linear(nn.Module):
+    """
+    Dilated linear layer.
+    Args:
+        input_channels (int): Number of input channels.
+        output_channels (int): Number of output channels.
+    Attributes:
+        mlp (nn.Conv2d): Convolutional layer with dilation.
+    """
+    def __init__(self, input_channels, output_channels):
+        """
+        Initialize the dilated linear layer.
+        Args:
+            input_channels (int): Number of input channels.
+            output_channels (int): Number of output channels.
+        """
+        super().__init__()
+        # Define the convolutional layer with a kernel size of (1, 2) and dilation of 2
+        self.mlp = torch.nn.Conv2d(input_channels, output_channels, kernel_size=(1, 2), dilation=2, padding=(0, 0), stride=(1, 1), bias=True)
+    def forward(self, input):
+        """
+        Forward pass of the dilated linear layer.
+        Args:
+            input (torch.Tensor): Input tensor.
+        Returns:
+            torch.Tensor: Output tensor.
+        """
+        # Apply the convolutional layer to the input tensor
+        output = self.mlp(input)
+        # Return the output tensor
+        return output
+"""*****************************************************************************************************************************************************************************************"""
+class SpatialAttention(nn.Module):
+    """An implementation of the Spatial Attention Module.
+    Args:
+        in_channels (int): Number of input features.
+        num_of_vertices (int): Number of vertices in the graph.
+        num_of_timesteps (int): Number of time lags.
+    """
+    def __init__(self, in_channels, num_of_timesteps, num_of_edge, num_of_vertices):
+        super(SpatialAttention, self).__init__()
+        # Define the weight matrices for the attention mechanism
+        self.W1 = nn.Parameter(torch.randn(num_of_timesteps).cuda(), requires_grad=True).cuda()
+        self.W2 = nn.Parameter(torch.randn(num_of_timesteps).cuda(), requires_grad=True).cuda()
+        self.W3 = nn.Parameter(torch.randn(in_channels, int(in_channels / 2)), requires_grad=True).cuda()
+        self.W4 = nn.Parameter(torch.randn(in_channels, int(in_channels / 2)), requires_grad=True).cuda()
+        # Define the output convolutional layer
+        self.out_conv = nn.Conv2d(in_channels=in_channels, out_channels=in_channels, kernel_size=(1, 1))
+        # Initialize the weight matrices
+        self._reset_parameters()
+    def _reset_parameters(self):
+        """Initialize the parameters of the module."""
+        for p in self.parameters():
+            if p.dim() > 1:
+                nn.init.xavier_uniform_(p)
+            else:
+                nn.init.uniform_(p)
+    def forward(self, x, idx, idy):
+        """
+        Making a forward pass of the spatial attention layer.
+        Args:
+            * **X** (PyTorch FloatTensor) - Node features for T time periods, with shape (B, N_nodes, F_in, T_in).
+        Return types:
+            * **S** (PyTorch FloatTensor) - Spatial attention score matrices, with shape (B, N_nodes, N_nodes).
+        """
+        # Calculate the left-hand side of the attention score matrix
+        lhs = torch.matmul(torch.matmul(x, self.W1), self.W3)
+        # Calculate the right-hand side of the attention score matrix
+        rhs = torch.matmul(torch.matmul(x, self.W2), self.W4)
+        # Concatenate the left-hand side and right-hand side along the feature dimension
+        sum = torch.cat([lhs[:, idx, :], rhs[:, idy, :]], dim=2)
+        # Reshape the sum tensor
+        sum = torch.unsqueeze(sum, dim=3).transpose(1, 2)
+        # Pass the reshaped sum tensor through the output convolutional layer
+        S = self.out_conv(sum)
+        # Squeeze and transpose the output tensor to get the final attention score matrix
+        S = torch.squeeze(S).transpose(1, 2)
+        return S
+"""*****************************************************************************************************************************************************************************************"""
+class GraphConvNet(nn.Module):
+    """
+    A Graph Convolutional Network (GCN) model.
+    Args:
+        input_channels (int): The number of input features per node.
+        output_channels (int): The number of output features per node.
+        dropout (float): The dropout rate to apply to the features after the MLP.
+        support_length (int): The length of the support sequence.
+        order (int): The order of the GCN.
+    """
+    def __init__(self, input_channels, output_channels, dropout, support_length=3, order=2):
+        super(GraphConvNet, self).__init__()
+        # Define the graph convolution layer
+        self.graphconv = graphconv()
+        # Calculate the number of intermediate channels
+        intermediate_channels = (order * support_length + 1) * input_channels
+        # Define the multi-layer perceptron (MLP)
+        self.mlp = linear(intermediate_channels, output_channels)
+        # dropout rate
+        self.dropout = dropout
+        # Order of graph convolution
+        self.order = order
+    def forward(self, x, support):
+        """
+        Forward pass of the GCN.
+        Args:
+            x (torch.Tensor): The input features.
+            support (List[torch.Tensor]): The support matrices.
+        Returns:
+            torch.Tensor: The output features.
+        """
+        # Initialize a list to store the intermediate outputs
+        output = [x]
+        # Apply graph convolution for each adjacency matrix in the support list
+        for adjacency_matrix in support:
+            # Compute the intermediate input using graph convolution
+            intermediate_input = self.graphconv(x, adjacency_matrix)
+            # Append the intermediate input to the output list
+            output.append(intermediate_input)
+            # Apply graph convolution for additional iterations
+            for iteration in range(2, self.order + 1):
+                # Compute the next intermediate input using graph convolution
+                next_intermediate_input = self.graphconv(intermediate_input, adjacency_matrix)
+                # Append the next intermediate input to the output list
+                output.append(next_intermediate_input)
+                # Update the intermediate input for the next iteration
+                intermediate_input = next_intermediate_input
+        # Concatenate the intermediate outputs along the feature dimension
+        combined_features = torch.cat(output, dim=1)
+        # Apply the multi-layer perceptron (MLP)
+        transformed_features = self.mlp(combined_features)
+        # Apply dropout to the transformed features
+        dropout_applied_features = F.dropout(transformed_features, self.dropout, training=self.training)
+        return dropout_applied_features
+
+
+class DilatedGraphConvNet(nn.Module):
+    """
+    Dilated Graph Convolution Network model.
+    Args:
+        input_channels (int): Number of input channels.
+        output_channels (int): Number of output channels.
+        dropout (float): dropout rate.
+        order (int): Order of the dilated graph convolution.
+    Attributes:
+        my_graphconv (my_graphconv): MyGraphConv layer.
+        mlp (dilated_linear): Dilated linear layer.
+        dropout (nn.dropout): dropout layer.
+        order (int): Order of the dilated graph convolution.
+    """
+    def __init__(self, input_channels, output_channels, dropout, order=2):
+        """
+        Initialize the DilatedGraphConvNet model.
+        Args:
+            input_channels (int): Number of input channels.
+            output_channels (int): Number of output channels.
+            dropout (float): dropout rate.
+            order (int): Order of the dilated graph convolution.
+        """
+        super().__init__()
+        self.my_graphconv = my_graphconv()  # Define the MyGraphConv layer
+        input_channels = (order * 3 + 1) * input_channels  # Calculate the input channels for the dilated linear layer
+        self.mlp = dilated_linear(input_channels, output_channels)  # Define the dilated linear layer
+        self.dropout = dropout  # Define the dropout layer
+        self.order = order  # Define the order of the dilated graph convolution
+    def forward(self, x, support):
+        """
+        Forward pass of the DilatedGraphConvNet model.
+        Args:
+            x (torch.Tensor): Input tensor.
+            support (List[torch.Tensor]): List of adjacency matrices.
+        Returns:
+            torch.Tensor: Output tensor.
+        """
+        output = [x]  # Initialize an empty list to store the output of each graph convolution layer
+        for adjacency_matrix in support:  # Iterate over the list of adjacency matrices
+            intermediate_input = self.my_graphconv(x, adjacency_matrix)  # Apply the MyGraphConv layer to the input tensor and the current adjacency matrix
+            output.append(intermediate_input)  # Append the intermediate output to the list
+            for iteration in range(2, self.order + 1):  # Iterate over the remaining iterations
+                next_intermediate_input = self.my_graphconv(intermediate_input, adjacency_matrix)  # Apply the MyGraphConv layer to the intermediate input and the same adjacency matrix
+                output.append(next_intermediate_input)  # Append the next intermediate output to the list
+                intermediate_input = next_intermediate_input  # Update the intermediate input
+        combined_features = torch.cat(output, dim=1)  # Concatenate all the outputs along the channel dimension
+        transformed_features = self.mlp(combined_features)  # Apply the dilated linear layer to the concatenated features
+        dropout_applied_features = F.dropout(transformed_features, self.dropout, training=self.training)  # Apply dropout to the transformed features
+        return dropout_applied_features  # Return the dropout-applied features
+
+
+class HyperGraphConvNet(nn.Module):
+    """
+    HyperGraph Convolution Network model.
+    Args:
+        input_channels (int): Number of input channels.
+        output_channels (int): Number of output channels.
+        dropout (float): dropout rate.
+        order (int): Order of the hypergraph convolution.
+    Attributes:
+        graphconv (graphconv): GraphConv layer.
+        mlp (linear): Linear layer.
+        dropout (nn.dropout): dropout layer.
+        order (int): Order of the hypergraph convolution.
+    """
+    def __init__(self, input_channels, output_channels, dropout, order=2):
+        """
+        Initialize the HyperGraphConvNet model.
+        Args:
+            input_channels (int): Number of input channels.
+            output_channels (int): Number of output channels.
+            dropout (float): dropout rate.
+            order (int): Order of the hypergraph convolution.
+        """
+        super().__init__()
+        self.graphconv = graphconv()  # Define the GraphConv layer
+        input_channels = (order + 1) * input_channels  # Calculate the input channels for the linear layer
+        self.mlp = linear(input_channels, output_channels)  # Define the linear layer
+        self.dropout = dropout  # Define the dropout layer
+        self.order = order  # Define the order of the hypergraph convolution
+    def forward(self, x, G):
+        """
+        Forward pass of the HyperGraphConvNet model.
+        Args:
+            x (torch.Tensor): Input tensor.
+            G (List[torch.Tensor]): List of edge index matrices.
+        Returns:
+            torch.Tensor: Output tensor.
+        """
+        output = [x]  # Initialize an empty list to store the output of each graph convolution layer
+        support = [G]  # Initialize an empty list to store the adjacency matrices
+        for adjacency_matrix in support:  # Iterate over the list of adjacency matrices
+            intermediate_input = self.graphconv(x, adjacency_matrix)  # Apply the GraphConv layer to the input tensor and the current adjacency matrix
+            output.append(intermediate_input)  # Append the intermediate output to the list
+            for iteration in range(2, self.order + 1):  # Iterate over the remaining iterations
+                next_intermediate_input = self.graphconv(intermediate_input, adjacency_matrix)  # Apply the GraphConv layer to the intermediate input and the same adjacency matrix
+                output.append(next_intermediate_input)  # Append the next intermediate output to the list
+                intermediate_input = next_intermediate_input  # Update the intermediate input
+        combined_features = torch.cat(output, dim=1)  # Concatenate all the outputs along the channel dimension
+        transformed_features = self.mlp(combined_features)  # Apply the linear layer to the concatenated features
+        dropout_applied_features = F.dropout(transformed_features, self.dropout, training=self.training)  # Apply dropout to the transformed features
+        return dropout_applied_features  # Return the dropout-applied features
+
+
+
+class HyperGraphConvNet_edge_At(nn.Module):
+    """
+    HyperGraph Convolution Network with Edge Attention model.
+    Args:
+        input_channels (int): Number of input channels.
+        output_channels (int): Number of output channels.
+        dropout (float): dropout rate.
+        order (int): Order of the hypergraph convolution.
+    Attributes:
+        graphconv (graphconv): GraphConv layer.
+        mlp (linear): Linear layer.
+        dropout (nn.dropout): dropout layer.
+        order (int): Order of the hypergraph convolution.
+    """
+    def __init__(self, input_channels, output_channels, dropout, order=1):
+        """
+        Initialize the HyperGraphConvNet_edge_At model.
+        Args:
+            input_channels (int): Number of input channels.
+            output_channels (int): Number of output channels.
+            dropout (float): dropout rate.
+            order (int): Order of the hypergraph convolution.
+        """
+        super().__init__()
+        self.graphconv = graphconv()  # Define the GraphConv layer
+        input_channels = (order + 1) * input_channels  # Calculate the input channels for the linear layer
+        self.mlp = linear(input_channels, output_channels)  # Define the linear layer
+        self.dropout = dropout  # Define the dropout layer
+        self.order = order  # Define the order of the hypergraph convolution
+    def forward(self, x, G):
+        """
+        Forward pass of the HyperGraphConvNet_edge_At model.
+        Args:
+            x (torch.Tensor): Input tensor.
+            G (List[torch.Tensor]): List of edge index matrices.
+        Returns:
+            torch.Tensor: Output tensor.
+        """
+        output = [x]  # Initialize an empty list to store the output of each graph convolution layer
+        support = [G]  # Initialize an empty list to store the adjacency matrices
+        for adjacency_matrix in support:  # Iterate over the list of adjacency matrices
+            intermediate_input = self.graphconv(x, adjacency_matrix)  # Apply the GraphConv layer to the input tensor and the current adjacency matrix
+            output.append(intermediate_input)  # Append the intermediate output to the list
+            for iteration in range(2, self.order + 1):  # Iterate over the remaining iterations
+                next_intermediate_input = self.graphconv(intermediate_input, adjacency_matrix)  # Apply the GraphConv layer to the intermediate input and the same adjacency matrix
+                output.append(next_intermediate_input)  # Append the next intermediate output to the list
+                intermediate_input = next_intermediate_input  # Update the intermediate input
+        combined_features = torch.cat(output, dim=1)  # Concatenate all the outputs along the channel dimension
+        transformed_features = self.mlp(combined_features)  # Apply the linear layer to the concatenated features
+        dropout_applied_features = F.dropout(transformed_features, self.dropout, training=self.training)  # Apply dropout to the transformed features
+        return dropout_applied_features  # Return the dropout-applied features
+
+
+class DilatedHyperGraphConvNet(nn.Module):
+    """
+    Dilated HyperGraph Convolution Network model.
+    Args:
+        input_channels (int): Number of input channels.
+        output_channels (int): Number of output channels.
+        dropout (float): dropout rate.
+        order (int): Order of the dilated hypergraph convolution.
+    Attributes:
+        my_graphconv (my_graphconv): MyGraphConv layer.
+        mlp (dilated_linear): Dilated linear layer.
+        dropout (nn.dropout): dropout layer.
+        order (int): Order of the dilated hypergraph convolution.
+    """
+    def __init__(self, input_channels, output_channels, dropout, order=2):
+        """
+        Initialize the DilatedHyperGraphConvNet model.
+        Args:
+            input_channels (int): Number of input channels.
+            output_channels (int): Number of output channels.
+            dropout (float): dropout rate.
+            order (int): Order of the dilated hypergraph convolution.
+        """
+        super().__init__()
+        self.my_graphconv = my_graphconv()  # Define the MyGraphConv layer
+        input_channels = (order + 1) * input_channels  # Calculate the input channels for the dilated linear layer
+        self.mlp = dilated_linear(input_channels, output_channels)  # Define the dilated linear layer
+        self.dropout = dropout  # Define the dropout layer
+        self.order = order  # Define the order of the dilated hypergraph convolution
+    def forward(self, x, G):
+        """
+        Forward pass of the DilatedHyperGraphConvNet model.
+        Args:
+            x (torch.Tensor): Input tensor.
+            G (List[torch.Tensor]): List of edge index matrices.
+        Returns:
+            torch.Tensor: Output tensor.
+        """
+        output = [x]  # Initialize an empty list to store the output of each graph convolution layer
+        support = [G]  # Initialize an empty list to store the adjacency matrices
+        for adjacency_matrix in support:  # Iterate over the list of adjacency matrices
+            intermediate_input = self.my_graphconv(x, adjacency_matrix)  # Apply the MyGraphConv layer to the input tensor and the current adjacency matrix
+            output.append(intermediate_input)  # Append the intermediate output to the list
+            for iteration in range(2, self.order + 1):  # Iterate over the remaining iterations
+                next_intermediate_input = self.my_graphconv(intermediate_input, adjacency_matrix)  # Apply the MyGraphConv layer to the intermediate input and the same adjacency matrix
+                output.append(next_intermediate_input)  # Append the next intermediate output to the list
+                intermediate_input = next_intermediate_input  # Update the intermediate input
+        combined_features = torch.cat(output, dim=1)  # Concatenate all the outputs along the channel dimension
+        transformed_features = self.mlp(combined_features)  # Apply the dilated linear layer to the concatenated features
+        dropout_applied_features = F.dropout(transformed_features, self.dropout, training=self.training)  # Apply dropout to the transformed features
+        return dropout_applied_features  # Return the dropout-applied features
+"""*****************************************************************************************************************************************************************************************"""
+def hyperConverting (Matrixfile,Bests_k):
+    # Try to load the adjacency matrix from the pickle file
+    try:
+        _, _, adjacencyMatrix = picklefileuploading(Matrixfile)
+    except:
+        # If that fails, load the pickle file directly
+        adjacencyMatrix = picklefileuploading(Matrixfile)
+    # Assign the adjacency matrix to the variable hyperadjacency
+    hyperadjacency = adjacencyMatrix
+    # Store the value of the Bests_k parameter in the variable Bests
+    Bests = Bests_k
+    # Subtract the identity matrix from the adjacency matrix to ensure that the diagonal elements are zero
+    hyperadjacency = hyperadjacency - np.identity(hyperadjacency.shape[0])
+    # Convert the adjacency matrix to a tensor and cast it to the float32 data type
+    hyperadjacency = torch.from_numpy(hyperadjacency.astype(np.float32))
+    # Select the Bests k elements from each row and column of the adjacency matrix and store their indices in the variables idx and idy, respectively
+    _, idx = torch.topk(hyperadjacency, Bests, dim=0)
+    _, idy = torch.topk(hyperadjacency, Bests, dim=1)
+    # Create an empty tensor BestMatrix1 and fill it with zeros. Then, for each row of the adjacency matrix, copy the non-zero elements to the corresponding row of BestMatrix1
+    BestMatrix1 = torch.zeros([hyperadjacency.shape[0], hyperadjacency.shape[1]])
+    for i in range(hyperadjacency.shape[0]):
+        BestMatrix1[idx[:, i], i] = hyperadjacency[idx[:, i], i]
+    # Create an empty tensor BestMatrix2 and fill it with zeros. Then, for each column of the adjacency matrix, copy the non-zero elements to the corresponding column of BestMatrix2
+    BestMatrix2 = torch.zeros([hyperadjacency.shape[0], hyperadjacency.shape[1]])
+    for j in range(hyperadjacency.shape[0]):
+        BestMatrix2[j, idy[j, :]] = hyperadjacency[j, idy[j, :]]
+    # Combine the two tensors BestMatrix1 and BestMatrix2 into a new tensor BestMatrix
+    BestMatrix = torch.where(BestMatrix1 != 0, BestMatrix1, BestMatrix2)
+    # Restore the adjacency matrix by adding the identity matrix to BestMatrix
+    hyperadjacency = BestMatrix + torch.eye(hyperadjacency.shape[0])
+    # Convert the adjacency matrix back to a NumPy array
+    hyperadjacency = hyperadjacency.numpy()
+    # Store the number of nodes in the graph in the variable NUMNODES
+    NUMNODES = hyperadjacency.shape[0]
+    # Store the number of edges in the graph in the variable edgesNumber
+    edgesNumber = int((len(np.nonzero(hyperadjacency)[0])))
+    # Create an empty matrix adjacency of size edgesNumber rows by NUMNODES columns
+    adjacency = np.zeros((edgesNumber, NUMNODES))
+    # Create two empty matrices adjacencyMatrix1 and adjacencyMatrix2 of size edgesNumber rows by NUMNODES columns
+    adjacencyMatrix1 = np.zeros((edgesNumber, NUMNODES))
+    adjacencyMatrix2 = np.zeros((edgesNumber, NUMNODES))
+    # Create an empty array WeightMatrix of size edgesNumber rows by 1 column
+    WeightMatrix = np.zeros((edgesNumber,1))
+    # Initialize counter counter variable counter
+    counter = 0
+    # Iterate over the rows and columns of the adjacency matrix
+    for i in range(hyperadjacency.shape[0]):
+        for j in range(hyperadjacency.shape[1]):
+            # If the element is non-zero, set the corresponding elements in adjacency, adjacencyMatrix1, adjacencyMatrix2, and WeightMatrix
+            if(hyperadjacency[i][j]!=0.0):
+                adjacency[counter, i] = 1.0
+                adjacency[counter, j] = 1.0
+                adjacencyMatrix1[counter, i] = 1.0
+                adjacencyMatrix2[counter, j] = 1.0
+                if(i==j):
+                    WeightMatrix[counter, 0] = 1.0
+                else:
+                    WeightMatrix[counter,0] = adjacencyMatrix[i,j]
+                counter = counter+1
+    # Set the WeightMatrix to 1.0 minus itself
+    WeightMatrix = 1.0-WeightMatrix
+    # Create a matrix onesWeight of ones with the same dimensions as the adjacency matrix
+    onesWeight = np.ones(NUMNODES)
+    # Calculate the degree vector (verticesDegree) of the adjacency matrix
+    verticesDegree = np.sum(adjacency * onesWeight, axis=1)
+    # Calculate the degree centrality (edgesDegree) of the adjacency matrix
+    edgesDegree = np.sum(adjacency, axis=0)
+    # Take the reciprocal of the degree centrality
+    normalizedEdgesDegree = np.power(edgesDegree, -1)
+    # Replace infinities with 0
+    normalizedEdgesDegree[np.isinf(normalizedEdgesDegree)] = 0.
+    # Create a diagonal matrix (EdgesDegreeMatrix) from the reciprocal of the degree centrality
+    EdgesDegreeMatrix = np.mat(np.diag(normalizedEdgesDegree))
+    # Create a diagonal matrix (normalizedVerticesDegree) from the square root of the degree vector
+    normalizedVerticesDegree = np.mat(np.diag(np.power(verticesDegree, -0.5)))
+    # Convert the adjacency matrix (adjacency) to a matrix
+    adjacency = np.mat(adjacency)
+    # Calculate the transpose of the adjacency matrix (transeposedAdjacency)
+    transeposedAdjacency = adjacency.T
+    # Convert the transpose of the adjacency matrix (transeposedAdjacency) to a sparse coo matrix
+    transeposedAdjacency = sp.coo_matrix(transeposedAdjacency)
+    # Calculate the adjacencyROWsum of the transpose of the adjacency matrix (transeposedAdjacency)
+    adjacencyROWsum = np.array(transeposedAdjacency.sum(1)).flatten()
+    # Take the reciprocal of the adjacencyROWsum
+    normalizedROWsum = np.power(adjacencyROWsum, -1).flatten()
+    # Replace infinities with 0
+    normalizedROWsum[np.isinf(normalizedROWsum)] = 0.
+    # Create a diagonal matrix (Matrix) from the reciprocal of the adjacencyROWsum
+    Matrix = sp.diags(normalizedROWsum)
+    # Calculate a new temporal positioning matrix (lastAdjacency)
+    lastAdjacency = Matrix.dot(transeposedAdjacency).astype(np.float32).todense()
+    # Calculate the first graph (graph1)
+    graph1 = normalizedVerticesDegree * adjacency
+    # Calculate the second graph (graph2)
+    graph2 = EdgesDegreeMatrix * transeposedAdjacency * normalizedVerticesDegree
+    hyperAdjacencyCoo = adjacencyMatrix - np.identity(NUMNODES)
+    # Convert the sparse adjacency matrix (hyperAdjacencyCoo) to a sparse coo matrix
+    hyperAdjacencyCoo = sp.coo_matrix(hyperAdjacencyCoo)
+    # Convert the sparse coo matrix (hyperAdjacencyCoo) to a dense matrix and cast it to the float32 data type
+    hyperAdjacencyCoo = hyperAdjacencyCoo.tocoo().astype(np.float32)
+    # Convert the first graph (graph1) to a tensor and cast it to the float32 data type
+    graph1 = graph1.astype(np.float32)
+    # Convert the second graph (graph2) to a tensor and cast it to the float32 data type
+    graph2 = graph2.astype(np.float32)
+    # Convert the adjacency matrix (adjacency) to a tensor and cast it to the float32 data type
+    adjacency = adjacency.astype(np.float32)
+    # Convert the transpose of the adjacency matrix (transeposedAdjacency) to a tensor and cast it to the float32 data type
+    transeposedAdjacency = adjacency.T.astype(np.float32)
+    # Convert the new temporal positioning matrix (lastAdjacency) to a tensor and cast it to the float32 data type
+    lastAdjacency = torch.from_numpy(lastAdjacency.astype(np.float32))
+    # Convert the first adjacency matrix (adjacencyMatrix1) to a tensor and cast it to the float32 data type
+    adjacencyMatrix1 = torch.from_numpy(adjacencyMatrix1.astype(np.float32))
+    # Convert the second adjacency matrix (adjacencyMatrix2) to a tensor and cast it to the float32 data type
+    adjacencyMatrix2 = torch.from_numpy(adjacencyMatrix2.astype(np.float32))
+    # Convert the loss function weight (WeightMatrix) to a tensor and cast it to the float32 data type
+    WeightMatrix = torch.from_numpy(WeightMatrix.astype(np.float32))
+    return adjacencyMatrix1, adjacencyMatrix2, transeposedAdjacency, WeightMatrix, graph1, graph2
+def ConvertingNodesToHyperEdges(Nodesfeas, adjacencyMatrix1, adjacencyMatrix2, operation="concat"):
+    # Calculate the edge features for the first adjacency matrix
+    Edgesfeas1 = torch.einsum('ncvl,wv->ncwl', (Nodesfeas, adjacencyMatrix1))
+    # Calculate the edge features for the second adjacency matrix
+    Edgesfeas2 = torch.einsum('ncvl,wv->ncwl', (Nodesfeas, adjacencyMatrix2))
+    # Perform the specified operation on the edge features
+    if operation == "concat":
+        # Concatenate the edge features
+        Edgesfeas = torch.cat([Edgesfeas1, Edgesfeas2], dim=1)
+    else:
+        raise ValueError("Invalid operation: {}".format(operation))
+    # Return the transformed edge features
+    return Edgesfeas
+def graphCreating(NodesFeatures, edgefeatures, lastAdjacency):
+    # Calculate the new edge features
+    EdgesFeatures = torch.einsum('ncvl,wv->ncwl', (edgefeatures, lastAdjacency))
+    # Concatenate the edge features and the new edge features
+    NodesFeatures = torch.cat([NodesFeatures, EdgesFeatures], dim=1)
+    # Return the fused edge and node features
+    return NodesFeatures
+
+"""*****************************************************************************************************************************************************************************************"""
+"""**Util**"""
+"""*****************************************************************************************************************************************************************************************"""
+# Define a class to handle data for batched loading
+class UploadingData(object):
+   # Initialize the class with input data, batch size, and padding option
+   # Args:
+   #   xs: Input data for features
+   #   ys: Input data for labels
+   #   batchSize: The desired batch size for data loading
+   #   pad_with_last_sample: Boolean indicating whether to pad with the last sample
+   def __init__(self, xs, ys, batchSize, pad_with_last_sample=True):
+       # Store the batch size
+       self.batchSize = batchSize
+       # Initialize the current index for batch iteration
+       self.current_ind = 0
+       # Pad with the last sample if specified
+       if pad_with_last_sample:
+           # Calculate the number of samples needed for padding
+           num_padding = (batchSize - (len(xs) % batchSize)) % batchSize
+           # Create padding samples by repeating the last samples
+           x_padding = np.repeat(xs[-1:], num_padding, axis=0)
+           y_padding = np.repeat(ys[-1:], num_padding, axis=0)
+           # Concatenate the padding samples to the original data
+           xs = np.concatenate([xs, x_padding], axis=0)
+           ys = np.concatenate([ys, y_padding], axis=0)
+       # Store the total size of the data after padding
+       self.size = len(xs)
+       # Calculate the total number of batches
+       self.num_batch = int(self.size // self.batchSize)
+       # Store the input data and labels
+       self.xs = xs
+       self.ys = ys
+
+    # Shuffle the data
+   def shuffle(self):
+       # Create a random permutation of indices
+       permutation = np.random.permutation(self.size)
+       # Shuffle the data based on the permutation
+       xs, ys = self.xs[permutation], self.ys[permutation]
+       self.xs = xs
+       self.ys = ys
+
+    # Get an iterator to yield batches of data
+   def get_iterator(self):
+       # Reset the current index for batch iteration
+       self.current_ind = 0
+        # Define a wrapper function to yield batches
+       def _wrapper():
+           # Iterate through the batches
+           while self.current_ind < self.num_batch:
+               # Calculate the start and end indices for the current batch
+               start_ind = self.batchSize * self.current_ind
+               end_ind = min(self.size, self.batchSize * (self.current_ind + 1))
+               # Extract the batch data and labels
+               x_i = self.xs[start_ind: end_ind, ...]
+               y_i = self.ys[start_ind: end_ind, ...]
+               # Yield the batch
+               yield (x_i, y_i)
+               # Increment the current index for the next iteration
+               self.current_ind += 1
+       # Return the iterator function
+       return _wrapper()
+
+# Define a class for standardizing data within a specific scope
+class StandardScaler():
+   # Initialize the scaler with mean and standard deviation
+   # Args:
+   #   mean: The mean value to be used for standardization
+   #   std: The standard deviation to be used for standardization
+   def __init__(self, mean, std):
+       # Store the mean and standard deviation
+       self.mean = mean
+       self.std = std
+   # Transform the data using standardization
+   # Args:
+   #   data: The data to be standardized
+   # Returns:
+   #   The standardized data
+   def transform(self, data):
+       # Handle zero values by replacing them with the mean
+       mask = (data == 0)
+       data[mask] = self.mean
+       # Apply standardization formula
+       return (data - self.mean) / self.std
+   # Inverse the standardization process
+   # Args:
+   #   data: The standardized data to be inverse transformed
+   # Returns:
+   #   The original data
+   def inverse_transform(self, data):
+       # Apply inverse standardization formula
+       return (data * self.std) + self.mean
+
+# Function to symmetrize an adjacency matrix
+# Args:
+#   adj: The adjacency matrix to be symmetrized
+# Returns:
+#   The symmetrized adjacency matrix
+def sym_adj(adj):
+   # Convert the adjacency matrix to a sparse COO format
+   adj = sp.coo_matrix(adj)
+   # Calculate the sum of each row
+   adjacencyROWsum = np.array(adj.sum(1))
+   # Calculate the inverse square root of the row sums, handling infinite values
+   normalizedROWsum_sqrt = np.power(adjacencyROWsum, -0.5).flatten()
+   normalizedROWsum_sqrt[np.isinf(normalizedROWsum_sqrt)] = 0.
+   # Create a diagonal matrix with the inverse square roots
+   Matrix_inv_sqrt = sp.diags(normalizedROWsum_sqrt)
+   # Perform matrix multiplications to symmetrize the adjacency matrix
+   return adj.dot(Matrix_inv_sqrt).transpose().dot(Matrix_inv_sqrt).astype(np.float32).todense()
+
+# Function to load a CSV file as a NumPy array
+def picklefileuploading(pickle_file):
+   # Read the CSV file as a DataFrame and convert it to a NumPy array
+   csv_data = pd.read_csv(pickle_file, dtype=float, header=None).values
+   return csv_data
+
+# Function to load and symmetrize an adjacency matrix
+def load_adj(Matrixfile):
+   try:
+       # Attempt to load the adjacency matrix with additional data
+       _, _, adjacencyMatrix = picklefileuploading(Matrixfile)
+   except:
+       # Load only the adjacency matrix if the previous attempt fails
+       adjacencyMatrix = picklefileuploading(Matrixfile)
+   # Symmetrize the adjacency matrix and its transpose
+   adj = [sym_adj(adjacencyMatrix), sym_adj(np.transpose(adjacencyMatrix))]
+   return adj
+
+# Function to load the dataset and create data loaders
+def load_dataset(batchSize, valid_batchSize=None, test_batchSize=None):
+   # Initialize a dictionary to store the data
+   data = {}
+   # Load data for each category (train, val, test)
+   for category in ['train', 'val', 'test']:
+       # Load the NumPy archive for the category
+       cat_data = np.load(os.path.join(path + category + '.npz'))
+       # Extract features and labels
+       data['x_' + category] = cat_data['x']
+       data['y_' + category] = cat_data['y']
+   # Create a scaler based on the training data
+   Scaler = StandardScaler(mean=data['x_train'][..., 0].mean(), std=data['x_train'][..., 0].std())
+   # Apply scaling to the first dimension of all data categories
+   for category in ['train', 'val', 'test']:
+       data['x_' + category][..., 0] = Scaler.transform(data['x_' + category][..., 0])
+   # Create data loaders for each category
+   data['Uploading_Training'] = UploadingData(data['x_train'], data['y_train'], batchSize)
+   if valid_batchSize is not None:
+       data['Uploading_Validation'] = UploadingData(data['x_val'], data['y_val'], valid_batchSize)
+   if test_batchSize is not None:
+       data['Uploading_Test'] = UploadingData(data['x_test'], data['y_test'], test_batchSize)
+   # Store the scaler for future use
+   data['Scaler'] = Scaler
+   # Convert training features to a PyTorch tensor
+   torch.Tensor(data['x_train'])
+   return data
+
+# Function to calculate masked mean squared error (MSE)
+def masked_mse(preds, labels, null_val=np.nan):
+    # Create a mask based on the null value
+    # If null_val is NaN, create a mask for non-NaN values in labels
+    if np.isnan(null_val):
+        mask = ~torch.isnan(labels)
+    else:
+        # Otherwise, create a mask for values in labels that are not equal to null_val
+        mask = (labels != null_val)
+    # Convert mask to float and normalize it
+    mask = mask.float()
+    mask /= torch.mean((mask))  # Note: This line seems unconventional for normalization
+    # Handle potential NaN values in the mask
+    mask = torch.where(torch.isnan(mask), torch.zeros_like(mask), mask)
+    # Calculate squared errors and apply the mask
+    loss = (preds - labels) ** 2
+    loss = loss * mask
+    # Handle potential NaN values in the loss
+    loss = torch.where(torch.isnan(loss), torch.zeros_like(loss), loss)
+    # Return the mean of the masked loss
+    return torch.mean(loss)
+
+# Function to calculate masked root mean squared error (RMSE)
+def masked_rmse(preds, labels, null_val=np.nan):
+    # Calculate RMSE using masked MSE
+    return torch.sqrt(masked_mse(preds=preds, labels=labels, null_val=null_val))
+# Function to calculate masked mean absolute error (MAE)
+def masked_mae(preds, labels, null_val=np.nan):
+    # Create a mask based on the null value (similar to masked_mse)
+    if np.isnan(null_val):
+        mask = ~torch.isnan(labels)
+    else:
+        mask = (labels != null_val)
+    # Convert mask to float and normalize it (similar to masked_mse)
+    mask = mask.float()
+    mask /= torch.mean((mask))
+    # Handle potential NaN values in the mask (similar to masked_mse)
+    mask = torch.where(torch.isnan(mask), torch.zeros_like(mask), mask)
+    # Calculate absolute errors and apply the mask
+    loss = torch.abs(preds - labels)
+    loss = loss * mask
+    # Handle potential NaN values in the loss (similar to masked_mse)
+    loss = torch.where(torch.isnan(loss), torch.zeros_like(loss), loss)
+    # Return the mean of the masked loss
+    return torch.mean(loss)
+
+# Function to calculate masked mean absolute percentage error (MAPE)
+def masked_mape(preds, labels, null_val=np.nan):
+    # Create a mask based on the null value (similar to masked_mse)
+    if np.isnan(null_val):
+        mask = ~torch.isnan(labels)
+    else:
+        mask = (labels != null_val)
+    # Convert mask to float and normalize it (similar to masked_mse)
+    mask = mask.float()
+    mask /= torch.mean((mask))
+    # Handle potential NaN values in the mask (similar to masked_mse)
+    mask = torch.where(torch.isnan(mask), torch.zeros_like(mask), mask)
+    # Calculate absolute percentage errors and apply the mask
+    loss = torch.abs(preds - labels) / labels
+    loss = loss * mask
+    # Handle potential NaN values in the loss (similar to masked_mse)
+    loss = torch.where(torch.isnan(loss), torch.zeros_like(loss), loss)
+    # Return the mean of the masked loss
+    return torch.mean(loss)
+
+# Function to calculate multiple metrics
+def metric(pred, real):
+   # Calculate MAE using masked_mae and extract the scalar value
+   mae = masked_mae(pred, real, 0.0).item()  # Calculate MAE with a null value of 0.0
+   # Calculate MAPE using masked_mape and extract the scalar value
+   mape = masked_mape(pred, real, 0.0).item()  # Calculate MAPE with a null value of 0.0
+   # Calculate RMSE using masked_rmse and extract the scalar value
+   rmse = masked_rmse(pred, real, 0.0).item()  # Calculate RMSE with a null value of 0.0
+   # Return the calculated MAE, MAPE, and RMSE values as a tuple
+   return mae, mape, rmse
+"""*****************************************************************************************************************************************************************************************"""
+"""**engine**"""
+"""*****************************************************************************************************************************************************************************************"""
+class trainer():
+  """
+  This class defines a trainer object for training a graph neural network model.
+
+  Args:
+      batchSize (int): Size of the training batch.
+      scaler (object): Scaler object for transforming data.
+      in_dim (int): Input dimension of the data.
+      seq_length (int): Sequence length of the data.
+      NodesNumbers (int): Number of nodes in the graph.
+      nhid (int): Number of hidden units in the model.
+      dropout (float): Dropout rate for regularization.
+      lrate (float): Learning rate for the optimizer.
+      wdecay (float): Weight decay parameter for the optimizer.
+      SupportsList (list): List of adjacency matrices representing graph structure.
+      adjacencyMatrix1 (tensor): First adjacency matrix.
+      adjacencyMatrix2 (tensor): Second adjacency matrix (if applicable).
+      graph1 (object): First graph object (if applicable).
+      graph2 (object): Second graph object (if applicable).
+      lastAdjacency (tensor): Last adjacency matrix.
+      WeightMatrix (tensor): Weight matrix for the model.
+      clip (float, optional): Gradient clipping threshold. Defaults to 3.
+      lr_de_rate (float, optional): Learning rate decay rate. Defaults to 0.97.
+  """
+
+  def __init__(self, batchSize, scaler, in_dim, seq_length, NodesNumbers, nhid , dropout, lrate, wdecay,
+              SupportsList, adjacencyMatrix1, adjacencyMatrix2, graph1, graph2, lastAdjacency, WeightMatrix, clip=3, lr_de_rate=0.97):
+    """
+    Initializes the trainer object.
+
+    Args:
+        batchSize (int): Size of the training batch.
+        scaler (object): Scaler object for transforming data.
+        in_dim (int): Input dimension of the data.
+        seq_length (int): Sequence length of the data.
+        NodesNumbers (int): Number of nodes in the graph.
+        nhid (int): Number of hidden units in the model.
+        dropout (float): Dropout rate for regularization.
+        lrate (float): Learning rate for the optimizer.
+        wdecay (float): Weight decay parameter for the optimizer.
+        SupportsList (list): List of adjacency matrices representing graph structure.
+        adjacencyMatrix1 (tensor): First adjacency matrix.
+        adjacencyMatrix2 (tensor): Second adjacency matrix (if applicable).
+        graph1 (object): First graph object (if applicable).
+        graph2 (object): Second graph object (if applicable).
+        lastAdjacency (tensor): Last adjacency matrix.
+        WeightMatrix (tensor): Weight matrix for the model.
+        clip (float, optional): Gradient clipping threshold. Defaults to 3.
+        lr_de_rate (float, optional): Learning rate decay rate. Defaults to 0.97.
+    """
+
+    self.model = My_model(  # Create the graph neural network model
+        batchSize=batchSize,
+        adjacencyMatrix1=adjacencyMatrix1,
+        adjacencyMatrix2=adjacencyMatrix2,
+        graph1=graph1,
+        graph2=graph2,
+        lastAdjacency=lastAdjacency,
+        WeightMatrix=WeightMatrix,
+        NodesNumbers=NodesNumbers,
+        dropout=dropout,
+        SupportsList=SupportsList,
+        in_dim=in_dim,
+        out_dim=seq_length,  # Assuming out_dim is same as seq_length
+        OutputChannelsFromPreviousLayer=nhid,
+        DilationChannelsNumber=nhid,
+        ChannelsSkipping=nhid * 8,
+        Finalchannels=nhid * 16
+    )
+    # Move the model to GPU if available
+    self.model.cuda()
+    # Adam optimizer
+    self.optimizer = optim.Adam(self.model.parameters(), lr=lrate, weight_decay=wdecay)
+    # Loss function (assumed to be masked mean absolute error)
+    self.loss = masked_mae
+    # Scaler for data transformation
+    self.scaler = scaler
+    # Gradient clipping threshold
+    self.clip = clip
+    # Learning rate decay rate (internal variable)
+    lr_decay_rate = lr_de_rate
+    # Learning rate scheduler
+    self.scheduler = optim.lr_scheduler.LambdaLR(self.optimizer, lr_lambda=lambda epoch: lr_decay_rate ** epoch)
+
+  def train(self, input, real_val):
+    """
+    Trains the model on a batch of data.
+
+    Args:
+        input (tensor): Input data batch.
+        real_val (tensor): Ground truth target values.
+    """
+    # Set the model to training mode
+    self.model.train()
+    # Zero out the gradients
+    self.optimizer.zero_grad()
+    # Pad the input with zeros
+    input = nn.functional.pad(input,(1,0,0,0))
+    # Pass the input through the model
+    output = self.model(input)
+    # Transpose the output
+    output = output.transpose(1,3)
+    # Unsqueeze the ground truth values
+    real = torch.unsqueeze(real_val,dim=1)
+    # Inverse transform the predictions
+    predict = self.scaler.inverse_transform(output)
+    # Calculate the loss
+    loss = self.loss(predict, real, 0.0)
+    # Backpropagate the loss
+    loss.backward()
+    # Clip gradients if necessary
+    if self.clip is not None:
+      torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.clip)
+    # Update the model parameters
+    self.optimizer.step()
+    # Calculate MAPE
+    mape = masked_mape(predict,real,0.0).item()
+    # Calculate RMSE
+    rmse = masked_rmse(predict,real,0.0).item()
+    # Return loss, MAPE, and RMSE
+    return loss.item(),mape,rmse
+
+  def eval(self, input, real_val):
+    """
+    Evaluates the model on a batch of data.
+
+    Args:
+        input (tensor): Input data batch.
+        real_val (tensor): Ground truth target values.
+    """
+    # Set the model to evaluation mode
+    self.model.eval()
+    # Pad the input with zeros
+    input = nn.functional.pad(input,(1,0,0,0))
+    # Pass the input through the model
+    output = self.model(input)
+    # Transpose the output
+    output = output.transpose(1,3)
+    # Unsqueeze the ground truth values
+    real = torch.unsqueeze(real_val,dim=1)
+    # Inverse transform the predictions
+    predict = self.scaler.inverse_transform(output)
+    # Calculate the loss
+    loss = self.loss(predict, real, 0.0)
+    # Calculate MAPE
+    mape = masked_mape(predict,real,0.0).item()
+    # Calculate RMSE
+    rmse = masked_rmse(predict,real,0.0).item()
+    # Return loss, MAPE, and RMSE
+    return loss.item(),mape,rmse
+
+"""*****************************************************************************************************************************************************************************************"""
+"""**train**"""
+"""*****************************************************************************************************************************************************************************************"""
+# Sets the path where the saved models will be stored.
+checkpoint_dir = '/content/drive/My Drive/checkpoints'
+# Sets the path to the input data.
+path = "/content/drive/MyDrive/"
+# Sets the name of the file containing the adjacency matrix.
+adjdata="adjacencyMatrix.csv"
+# Sets the device on which the model will be run.
+device ="graphics card"
+# Sets the learning rate.
+lrate=0.001
+# Sets the weight decay.
+weight_decay=0.0001
+# Sets the learning rate decay rate.
+lr_de_rate=0.97
+# Sets the number of iterations at which training results will be printed.
+print_every = 100
+# Sets the number of nodes in each graph.
+NodesNumbers=358
+# Sets the batch size.
+batchSize= 64
+# Sets the length of the input sequence.
+seq_length=12
+# Sets the dropout rate.
+dropout=0.3
+# Sets the seed for randomizing mathematical operations.
+seed=530302
+# Sets the number of training epochs.
+epochs = 1
+# Sets the number of best predictions to be stored.
+Bests_k=4
+# Sets the number of input features.
+in_dim=1
+# Sets the number of units in each hidden layer.
+nhid=40
+# Sets the gradient clipping threshold.
+clip=3
+
+# Defines the `setup_seed()` function. This function sets a seed for randomizing mathematical operations.
+def setup_seed(seed):
+    # Randomizes Numpy module.
+    np.random.seed(seed)
+    # Randomizes the CPU.
+    torch.manual_seed(seed)
+    # Randomizes the GPU.
+    torch.cuda.manual_seed_all(seed)
+
+def main():
+    # Sets a seed for randomizing mathematical operations.
+    setup_seed(seed)
+    # Loads the adjacency matrix from a CSV file.
+    adjacencyMatrix = load_adj(adjdata)
+    # Converts the adjacency matrix to a list of tensors and sends them to the GPU.
+    SupportsList = [torch.tensor(i).cuda() for i in adjacencyMatrix]
+    # Prepares the adjacency matrices, weight matrix, and graphs for the model.
+    adjacencyMatrix1, adjacencyMatrix2, lastAdjacency, WeightMatrix, graph1, graph2 = hyperConverting(adjdata, Bests_k)
+    # Loads the dataset.
+    UploadingData = load_dataset(batchSize, batchSize, batchSize)
+    # Extracts the scaler object from the UploadingData.
+    Scaler = UploadingData['Scaler']
+    # Reshapes the weight matrix for the model.
+    WeightMatrix = (((WeightMatrix.t()).unsqueeze(0)).unsqueeze(3)).repeat(batchSize, 1, 1, 1)
+    # Sends the adjacency matrices, graphs, and weight matrix to the GPU.
+    adjacencyMatrix1 = adjacencyMatrix1.cuda()
+    adjacencyMatrix2 = adjacencyMatrix2.cuda()
+    graph1 = torch.tensor(graph1).cuda()
+    graph2 = torch.tensor(graph2).cuda()
+    lastAdjacency = torch.tensor(lastAdjacency).cuda()
+    WeightMatrix = WeightMatrix.cuda()
+    # Creates an instance of the trainer class.
+    engine = trainer(batchSize, Scaler, in_dim, seq_length, NodesNumbers, nhid, dropout,
+                     lrate,weight_decay, SupportsList, adjacencyMatrix1, adjacencyMatrix2, graph1, graph2,
+                      lastAdjacency, WeightMatrix, clip, lr_de_rate)
+    def checkpoint(epoch, log):
+       """
+       Saves the model weights to a file.
+       Args:
+           epoch (int): The current epoch.
+           log (str): A log string.
+       """
+       ### Saves the model weights to a file.
+       torch.save(engine.model.state_dict(), os.path.join(checkpoint_dir, 'model_weights_{}.pt'.format(epoch)))
+    def load_checkpoint(epoch):
+       """
+       Loads the model weights from a file.
+       Args:
+           epoch (int): The epoch of the checkpoint to load.
+       """
+       ### Loads the model weights from a file.
+       engine.model.load_state_dict(torch.load(os.path.join(checkpoint_dir, 'model_weights_{}.pt'.format(epoch))))
+    ### Load the model weights from a specific epoch.
+    ### load_checkpoint(1)
+    # Prints a message to indicate that training is starting.
+    print("TrainingStarting...", flush=True)
+    # Initializes a list to store the training loss.
+    HisLoss = []
+    # Initializes lists to store the training time and validation time.
+    ValidationTime = []
+    TrainingTime = []
+    # Iterates over the epochs.
+    for i in range(1, epochs + 1):
+        # Prints a message to indicate the start of the current epoch.
+        print('***** Epoch: %03d START *****' % i)
+        # Initializes a list to store the training loss for the current epoch.
+        TrainingLoss = []
+        # Initializes a list to store the training MAPE for the current epoch.
+        Trainingmape = []
+        # Initializes a list to store the training RMSE for the current epoch.
+        Trainingrmse = []
+        # Records the start time of the current epoch.
+        t1 = time.time()
+        # Shuffles the training loader.
+        UploadingData['Uploading_Training'].shuffle()
+        # Iterates over the batches in the training loader.
+        for iter, (x, y) in enumerate(UploadingData['Uploading_Training'].get_iterator()):
+            # Converts the batch of input data to a tensor and sends it to the GPU.
+            trainx = torch.Tensor(x).cuda()
+            trainx = trainx.transpose(1, 3)
+            # Converts the batch of real values to a tensor and sends it to the GPU.
+            trainy = torch.Tensor(y).cuda()
+            trainy = trainy.transpose(1, 3)
+            # Calculates the training loss, MAPE, and RMSE for the current batch.
+            metrics = engine.train(trainx, trainy[:, 0, :, :])
+            # Append training metrics to lists
+            TrainingLoss.append(metrics[0])
+            Trainingmape.append(metrics[1])
+            Trainingrmse.append(metrics[2])
+            # Prints a message every `print_every` iterations with the current iteration, training loss, MAPE, and RMSE.
+            if iter % print_every == 0:
+                log = 'Iteration: {:03d}, TrainingLoss: {:.4f}, Trainingmape: {:.4f}, Trainingrmse: {:.4f}'
+                print(log.format(iter, TrainingLoss[-1], Trainingmape[-1], Trainingrmse[-1]), flush=True)
+                ### Commented out code to save the model weights after each epoch.
+                ### checkpoint(epochs, log)
+        t2 = time.time()
+        # Records the end time of the current epoch and calculates the training time.
+        TrainingTime.append(t2 - t1)
+        # Updates the learning rate using the scheduler.
+        engine.scheduler.step()
+        ### Initializes lists to store the validation loss, MAPE, and RMSE.
+        # Initialize an empty list to store validation loss values
+        ValidationLoss = []
+        # Initialize an empty list to store validation MAPE values
+        Validationmape = []
+        # Initialize an empty list to store validation RMSE values
+        Validationrmse = []
+        # Records the start time of the validation phase.
+        s1 = time.time()
+        # Iterates over the batches in the validation loader.
+        for iter, (x, y) in enumerate(UploadingData['Uploading_Validation'].get_iterator()):
+            # Converts the batch of input data to a tensor and sends it to the GPU.
+            # Convert data to tensor and move to GPU if available
+            testx = torch.Tensor(x).cuda()
+            # Transpose the data to the required format
+            testx = testx.transpose(1, 3)
+            # Converts the batch of real values to a tensor and sends it to the GPU.
+            # Convert data to tensor and move to GPU if available
+            testy = torch.Tensor(y).cuda()
+            # Transpose the data to the required format
+            testy = testy.transpose(1, 3)
+            # Calculates the validation loss, MAPE, and RMSE for the current batch.
+            metrics = engine.eval(testx, testy[:, 0, :, :])
+            # Append the validation loss to the list
+            ValidationLoss.append(metrics[0])
+            # Append the validation MAPE to the list
+            Validationmape.append(metrics[1])
+            # Append the validation RMSE to the list
+            Validationrmse.append(metrics[2])
+        # Records the end time of the validation phase and calculates the validation time.
+        # Iterates over the batches in the validation loader.
+        s2 = time.time()
+        # Format the log message for inference time
+        log = 'Epoch: {:03d}, Inference Time: {:.4f} secs'
+        # Print the log message for inference time
+        print(log.format(i, (s2 - s1)))
+        # Append the validation time to the list
+        ValidationTime.append(s2 - s1)
+        # Calculates the mean of the training loss, MAPE, and RMSE for the current epoch.
+        mTrainingLoss = np.mean(TrainingLoss)
+        mTrainingmape = np.mean(Trainingmape)
+        mTrainingrmse = np.mean(Trainingrmse)
+        # Calculates the mean of the validation loss, MAPE, and RMSE for the current epoch.
+        mValidationLoss = np.mean(ValidationLoss)
+        mValidationmape = np.mean(Validationmape)
+        mValidationrmse = np.mean(Validationrmse)
+        # Appends the mean validation loss to the list of validation losses.
+        HisLoss.append(mValidationLoss)
+        # Print the training and validation metrics for the current epoch
+        log = 'Epoch: {:03d}, Training Loss: {:.4f}, Training MAPE: {:.4f}, Train RMSE: {:.4f}, Validation Loss: {:.4f}, Validation MAPE: {:.4f}, Validation RMSE: {:.4f}, Training Time: {:.4f}/epoch'
+        print(log.format(i, mTrainingLoss, mTrainingmape, mTrainingrmse, mValidationLoss, mValidationmape, mValidationrmse, (t2 - t1)), flush=True)
+        # Print the end of the epoch
+        print('***** Epoch: %03d END *****' %i)
+        print('\n')
+          # Print the average training and inference time
+    print("Average Training Time: {:.4f} secs/epoch".format(np.mean(TrainingTime)))
+    print("Average Inference Time: {:.4f} secs".format(np.mean(ValidationTime)))
+    # Find the epoch with the best validation loss
+    bestid = np.argmin(HisLoss)
+    # Make predictions on the test data
+    outputs = []
+    realy = torch.Tensor(UploadingData['y_test']).cuda()
+    realy = realy.transpose(1,3)[:,0,:,:]
+    # Makes predictions for the test data
+    for iter, (x, y) in enumerate(UploadingData['Uploading_Test'].get_iterator()):
+        testx = torch.Tensor(x).cuda()
+        testx = testx.transpose(1,3)
+        # Makes predictions using linear regression.
+        with torch.no_grad():
+            preds = engine.model(testx).transpose(1,3)
+        # Combines the predictions for all batches.
+        outputs.append(preds.squeeze())
+    yhat = torch.cat(outputs,dim=0)
+    yhat = yhat[:realy.size(0),...]
+    # Print the end of training and best model's validation loss
+    print("End of Training")
+    print("Valid Loss on best Model", str(round(HisLoss[bestid],4)))
+    print("Best Model Epoch:", str(bestid+1))
+    # Evaluate the best model on the test data for different horizons
+    amae = []
+    amape = []
+    armse = []
+    for i in range(12):
+        pred = Scaler.inverse_transform(yhat[:,:,i])
+        real = realy[:,:,i]
+        metrics = metric(pred,real)
+        # Print the evaluation metrics for each horizon
+        log = 'Best_Model_Evaluation on test data for horizon {:d}, Test MAE: {:.4f}, Test MAPE: {:.4f}, Test RMSE: {:.4f}'
+        print(log.format(i+1, metrics[0], metrics[1], metrics[2]))
+        # Append the evaluation metrics to lists
+        amae.append(metrics[0])
+        amape.append(metrics[1])
+        armse.append(metrics[2])
+        # Print the average evaluation metrics over all horizons
+    log = 'On average over 12 horizons, Test MAE: {:.4f}, Test MAPE: {:.4f}, Test RMSE: {:.4f}'
+    print(log.format(np.mean(amae),np.mean(amape),np.mean(armse)))
+
+# Check if the code is running in the main program
+if __name__ == "__main__":
+    # Load the matrices from CSV files
+    data_dist = np.loadtxt("data_dist.csv", delimiter=",", skiprows=1)
+    lane_corr = np.loadtxt("lane_corr.csv", delimiter=",", skiprows=1)
+    holidays_corr = np.loadtxt("Holidays_corr.csv", delimiter=",", skiprows=1)
+    incidents_corr = np.loadtxt("incidents_corr.csv", delimiter=",", skiprows=1)
+    # Convert NumPy arrays to Tensors
+    x_tensors = []
+    for array in (data_dist, lane_corr, holidays_corr, incidents_corr):
+        x_tensors.append(torch.from_numpy(array.astype(np.float32)))
+    # Create the FusionGCN model
+    FusionGCN = FusionGCN(in_F=data_dist.shape[1], out_F=data_dist.shape[1], dropout=0.2)
+    # Compute the weighted adjacency matrix
+    weighted_adjacency_matrix = FusionGCN(x_tensors)
+    # Replace diagonal elements with 1.0
+    for i in range(weighted_adjacency_matrix.shape[0]):
+        weighted_adjacency_matrix[i, i] = 1.0
+    # Apply adaptive thresholding to achieve sparsity
+    weighted_adjacency_matrix = adaptive_thresholding(weighted_adjacency_matrix)
+    # Save the weighted adjacency matrix to a CSV file
+    np.savetxt("adjacencyMatrix.csv", weighted_adjacency_matrix, delimiter=",", fmt="%.2f")
+    # # Start the timer to measure the total time spent running the main function
+    t1 = time.time()
+    # Call the main function
+    main()
+    # Stop the timer
+    t2 = time.time()
+    # Print the total time spent
+    print("Total time spent: {:.4f}".format(t2 - t1))
